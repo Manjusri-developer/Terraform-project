@@ -1,0 +1,76 @@
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # allows the OIDC login
+  contents: read
+
+concurrency:
+  group: terraform
+
+env:
+  AWS_REGION: ap-south-1
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - run: terraform init -input=false
+      - run: terraform validate
+      - run: terraform plan -input=false -out=tfplan
+      - run: terraform show -no-color tfplan > plan.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tfplan
+          path: |
+            tfplan
+            plan.txt
+
+  apply:
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: production   # waits for your approval
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - run: terraform init -input=false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tfplan
+      - run: terraform apply -input=false tfplan
+      - run: terraform output
+      - name: Validate infrastructure
+        run: |
+          ID=$(terraform output -raw ec2_instance_id)
+          URL=$(terraform output -raw application_url)
+          VPC=$(terraform output -raw vpc_id)
+          BUCKET=$(terraform output -raw s3_bucket_name)
+          aws ec2 wait instance-status-ok --instance-ids $ID
+          aws ec2 describe-addresses --filters Name=instance-id,Values=$ID
+          aws ec2 describe-security-groups --filters Name=vpc-id,Values=$VPC
+          aws s3api get-bucket-versioning --bucket $BUCKET
+          aws s3api get-bucket-encryption --bucket $BUCKET
+          aws s3api get-public-access-block --bucket $BUCKET
+          aws iam get-role --role-name project-03-ec2-role
+          curl --fail --retry 20 --retry-delay 15 --retry-all-errors $URL
